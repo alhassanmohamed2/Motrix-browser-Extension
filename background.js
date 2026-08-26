@@ -231,8 +231,16 @@ async function sendToMotrix(url, filename, referer) {
         if (ytResponse.direct_url) url = ytResponse.direct_url;
         if (ytResponse.filename) filename = ytResponse.filename;
         if (ytResponse.headers) {
-          const headers = Object.entries(ytResponse.headers).map(([k, v]) => `${k}: ${v}`);
-          options.header = options.header ? options.header.concat(headers) : headers;
+          // For YouTube, yt-dlp's headers are critical — they must override any browser cookies/headers.
+          // YouTube's CDN will reject the download if it sees conflicting auth from both yt-dlp and browser cookies.
+          if (/youtube\.com|youtu\.be|googlevideo\.com/i.test(url)) {
+            options.header = Object.entries(ytResponse.headers).map(([k, v]) => `${k}: ${v}`);
+            // Add Origin header — YouTube's CDN now requires this
+            options.header.push('Origin: https://www.youtube.com');
+          } else {
+            const headers = Object.entries(ytResponse.headers).map(([k, v]) => `${k}: ${v}`);
+            options.header = options.header ? options.header.concat(headers) : headers;
+          }
         }
       }
     }
