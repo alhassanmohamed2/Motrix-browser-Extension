@@ -149,9 +149,13 @@ async function startBackgroundDownload(url, filename, notifyTitle, notifyMessage
 
 async function sendToMotrix(url, filename, referer) {
   try {
+    // If the URL is already a direct googlevideo.com CDN link (e.g. from "Fetch Qualities"),
+    // it was already resolved by yt-dlp. Skip HLS detection and re-resolution — just send it straight to Motrix.
+    const isAlreadyResolvedCdn = /googlevideo\.com\/videoplayback/i.test(url);
+
     // If it's an HLS stream (m3u8 or ISM), Motrix's aria2 engine cannot merge the chunks properly.
     // For LinkedIn, we first try the foogaro method to get a direct MP4 that Motrix CAN download.
-    const isHlsOrPlaylist = /\.m3u8(\?|$)/i.test(url) || /\.ism(\?|$|\/)/i.test(url) || url.includes('/playlist/vid/');
+    const isHlsOrPlaylist = !isAlreadyResolvedCdn && (/\.m3u8(\?|$)/i.test(url) || /\.ism(\?|$|\/)/i.test(url) || url.includes('/playlist/vid/'));
     
     if (isHlsOrPlaylist) {
       // For LinkedIn URLs, try foogaro method first: fetch public HTML to get direct MP4
@@ -224,7 +228,8 @@ async function sendToMotrix(url, filename, referer) {
 
     // Prefer resolving via yt-dlp against the *page* URL (referer), since that's
     // where the real title lives — the raw googlevideo CDN url never has it.
-    if (isVideoSite) {
+    // BUT: skip re-resolution if the URL was already resolved by "Fetch Qualities" (direct CDN link).
+    if (isVideoSite && !isAlreadyResolvedCdn) {
       const resolveTarget = /youtube\.com|youtu\.be/i.test(siteTestTarget) && referer ? referer : url;
       const ytResponse = await resolveWithYtDlp(resolveTarget);
       if (ytResponse && ytResponse.success) {
@@ -243,6 +248,15 @@ async function sendToMotrix(url, filename, referer) {
           }
         }
       }
+    } else if (isAlreadyResolvedCdn) {
+      // Already a direct CDN URL — just add the essential headers for YouTube
+      options.header = [
+        'User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36',
+        'Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'Accept-Language: en-us,en;q=0.5',
+        'Sec-Fetch-Mode: navigate',
+        'Origin: https://www.youtube.com'
+      ];
     }
 
     // Fallback: still no usable filename? Try the active tab title, then timestamp.
