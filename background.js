@@ -124,10 +124,12 @@ async function askUserConfirmation(message) {
   return true;
 }
 
-async function startBackgroundDownload(url, filename, notifyTitle, notifyMessage) {
-  const confirmed = await askUserConfirmation("Motrix cannot process this stream natively.\n\nDo you want the extension's background engine to download this video directly to your Downloads folder instead?");
-  if (!confirmed) {
-    return { success: false, error: 'User cancelled background download' };
+async function startBackgroundDownload(url, filename, notifyTitle, notifyMessage, skipConfirmation = false) {
+  if (!skipConfirmation) {
+    const confirmed = await askUserConfirmation("Motrix cannot process this stream natively.\n\nDo you want the extension's background engine to download this video directly to your Downloads folder instead?");
+    if (!confirmed) {
+      return { success: false, error: 'User cancelled background download' };
+    }
   }
   
   return new Promise((resolve) => {
@@ -149,6 +151,37 @@ async function startBackgroundDownload(url, filename, notifyTitle, notifyMessage
 
 async function sendToMotrix(url, filename, referer) {
   try {
+    // === YouTube Special Handling ===
+    // YouTube no longer offers pre-merged (video+audio) formats for most videos.
+    // Motrix/aria2 can only download single streams, so YouTube videos downloaded via Motrix
+    // will either fail or have no sound. The ONLY reliable way is to use yt-dlp which can
+    // download video+audio separately and merge them with ffmpeg.
+    const siteRef = referer || url;
+    const isYouTube = /youtube\.com|youtu\.be|googlevideo\.com/i.test(siteRef) || /googlevideo\.com/i.test(url);
+    if (isYouTube) {
+      // Use the page URL (referer) for yt-dlp so it can find the best quality with audio
+      const ytUrl = (referer && /youtube\.com|youtu\.be/i.test(referer)) ? referer : url;
+      
+      // Get a proper filename from the tab title if we don't have one
+      if (!filename || filename === 'videoplayback' || /^videoplayback/i.test(filename)) {
+        try {
+          const tabs = await chrome.tabs.query({active: true, currentWindow: true});
+          let cleanTitle = (tabs?.[0]?.title || '').replace(/[\\/:*?"<>|]/g, '').trim();
+          if (cleanTitle.endsWith(' - YouTube')) cleanTitle = cleanTitle.replace(' - YouTube', '');
+          if (cleanTitle && cleanTitle.toLowerCase() !== 'youtube') {
+            filename = cleanTitle;
+          }
+        } catch(e) {}
+      }
+      
+      // Go straight to background download — no confirmation needed for YouTube
+      return await startBackgroundDownload(ytUrl, filename || 'youtube_video', 
+        'YouTube Download Started', 
+        `Downloading "${filename || 'video'}" with full audio+video merge to your Downloads/Videos folder.`,
+        true // skipConfirmation flag
+      );
+    }
+
     // If the URL is already a direct googlevideo.com CDN link (e.g. from "Fetch Qualities"),
     // it was already resolved by yt-dlp. Skip HLS detection and re-resolution — just send it straight to Motrix.
     const isAlreadyResolvedCdn = /googlevideo\.com\/videoplayback/i.test(url);

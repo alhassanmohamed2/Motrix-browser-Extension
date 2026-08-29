@@ -101,8 +101,10 @@ while True:
                         os.makedirs(download_dir, exist_ok=True)
                     out_path = os.path.join(download_dir, f"{safe_title}.mp4")
                     
-                    # Run yt-dlp in the background to download the HLS stream
-                    cmd = f'{shlex.quote(yt_dlp_path)} --cookies-from-browser chrome -o {shlex.quote(out_path)} {shlex.quote(url)}'
+                    # Run yt-dlp in the background to download and merge video+audio
+                    # -f "bv*+ba/b" = best video + best audio, fallback to best single stream
+                    # --merge-output-format mp4 = merge into mp4 container for max compatibility
+                    cmd = f'{shlex.quote(yt_dlp_path)} --cookies-from-browser chrome -f "bv*+ba/b" --merge-output-format mp4 -o {shlex.quote(out_path)} {shlex.quote(url)}'
                     
                     # Start the process in the background, don't wait for it
                     subprocess.Popen(cmd, shell=True, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
