@@ -94,6 +94,10 @@ while True:
                     filename = received_message.get("filename", "linkedin_video")
                     format_id = received_message.get("format_id")
                     
+                    # Remove existing extension if present so we don't get .mp4.mp4
+                    if filename.lower().endswith('.mp4') or filename.lower().endswith('.webm'):
+                        filename = filename.rsplit('.', 1)[0]
+                        
                     safe_title = "".join([c for c in filename if c not in '<>:"/\\|?*\n\r\t']).rstrip()
                     safe_title = safe_title.replace(" ", "_")
                     if not safe_title: safe_title = "video"
