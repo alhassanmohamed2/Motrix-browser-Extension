@@ -152,6 +152,34 @@ async function startBackgroundDownload(url, filename, notifyTitle, notifyMessage
 
 async function sendToMotrix(url, filename, referer, format_id = null) {
   try {
+    // === YouTube Special Handling ===
+    // Motrix/aria2 cannot download YouTube HLS manifests or video-only streams.
+    // They will either fail silently with 403 Forbidden or download as 2KB text files.
+    // We MUST use the background yt-dlp downloader for YouTube.
+    const siteRef = referer || url;
+    const isYouTube = /youtube\.com|youtu\.be|googlevideo\.com/i.test(siteRef) || /googlevideo\.com/i.test(url);
+    
+    if (isYouTube) {
+      const ytUrl = (referer && /youtube\.com|youtu\.be/i.test(referer)) ? referer : url;
+      
+      if (!filename || filename === 'videoplayback' || /^videoplayback/i.test(filename)) {
+        try {
+          const tabs = await chrome.tabs.query({active: true, currentWindow: true});
+          let cleanTitle = (tabs?.[0]?.title || '').replace(/[\\/:*?"<>|]/g, '').trim();
+          if (cleanTitle.endsWith(' - YouTube')) cleanTitle = cleanTitle.replace(' - YouTube', '');
+          if (cleanTitle && cleanTitle.toLowerCase() !== 'youtube') {
+            filename = cleanTitle;
+          }
+        } catch(e) {}
+      }
+      
+      return await startBackgroundDownload(ytUrl, filename || 'youtube_video', 
+        'YouTube Download Started', 
+        `Downloading "${filename || 'video'}" in the background to your Downloads/Videos folder. (Motrix cannot download this format).`,
+        true, // skipConfirmation
+        format_id
+      );
+    }
 
     // If the URL is already a direct googlevideo.com CDN link (e.g. from "Fetch Qualities"),
     // it was already resolved by yt-dlp. Skip HLS detection and re-resolution — just send it straight to Motrix.
