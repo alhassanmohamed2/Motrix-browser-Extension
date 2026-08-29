@@ -469,6 +469,7 @@
                 chrome.runtime.sendMessage({
                   type: 'send-to-motrix',
                   url: f.url,
+                  format_id: f.format_id,
                   filename: outFilename,
                   referer: window.location.href
                 }, (response) => {

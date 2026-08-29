@@ -92,6 +92,8 @@ while True:
                 if action == "download_hls_background":
                     import shlex
                     filename = received_message.get("filename", "linkedin_video")
+                    format_id = received_message.get("format_id")
+                    
                     safe_title = "".join([c for c in filename if c not in '<>:"/\\|?*\n\r\t']).rstrip()
                     safe_title = safe_title.replace(" ", "_")
                     if not safe_title: safe_title = "video"
@@ -101,10 +103,16 @@ while True:
                         os.makedirs(download_dir, exist_ok=True)
                     out_path = os.path.join(download_dir, f"{safe_title}.mp4")
                     
+                    # If user selected a specific quality format_id, merge that with best audio.
+                    # Otherwise, use the overall best video + best audio.
+                    if format_id:
+                        format_spec = f"{format_id}+ba/b"
+                    else:
+                        format_spec = "bv*+ba/b"
+                        
                     # Run yt-dlp in the background to download and merge video+audio
-                    # -f "bv*+ba/b" = best video + best audio, fallback to best single stream
                     # --merge-output-format mp4 = merge into mp4 container for max compatibility
-                    cmd = f'{shlex.quote(yt_dlp_path)} --cookies-from-browser chrome -f "bv*+ba/b" --merge-output-format mp4 -o {shlex.quote(out_path)} {shlex.quote(url)}'
+                    cmd = f'{shlex.quote(yt_dlp_path)} --cookies-from-browser chrome -f {shlex.quote(format_spec)} --merge-output-format mp4 -o {shlex.quote(out_path)} {shlex.quote(url)}'
                     
                     # Start the process in the background, don't wait for it
                     subprocess.Popen(cmd, shell=True, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -138,13 +146,11 @@ while True:
                             if height and fps and fps > 30:
                                 label += f"{int(fps)}"
                                 
-                            if not has_audio:
-                                label += " (No Sound)"
-                                
                             label += f" .{ext}"
                             
                             formats.append({
                                 "url": f.get("url"),
+                                "format_id": f.get("format_id"),
                                 "label": label,
                                 "height": height or 0,
                                 "ext": ext

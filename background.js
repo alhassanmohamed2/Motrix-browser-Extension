@@ -124,7 +124,7 @@ async function askUserConfirmation(message) {
   return true;
 }
 
-async function startBackgroundDownload(url, filename, notifyTitle, notifyMessage, skipConfirmation = false) {
+async function startBackgroundDownload(url, filename, notifyTitle, notifyMessage, skipConfirmation = false, format_id = null) {
   if (!skipConfirmation) {
     const confirmed = await askUserConfirmation("Motrix cannot process this stream natively.\n\nDo you want the extension's background engine to download this video directly to your Downloads folder instead?");
     if (!confirmed) {
@@ -136,7 +136,8 @@ async function startBackgroundDownload(url, filename, notifyTitle, notifyMessage
     chrome.runtime.sendNativeMessage('com.motrix.ytdlp', {
       action: 'download_hls_background',
       url: url,
-      filename: filename || 'video'
+      filename: filename || 'video',
+      format_id: format_id
     }, (response) => {
       chrome.notifications.create({
         type: 'basic',
@@ -149,7 +150,7 @@ async function startBackgroundDownload(url, filename, notifyTitle, notifyMessage
   });
 }
 
-async function sendToMotrix(url, filename, referer) {
+async function sendToMotrix(url, filename, referer, format_id = null) {
   try {
     // === YouTube Special Handling ===
     // YouTube no longer offers pre-merged (video+audio) formats for most videos.
@@ -178,7 +179,8 @@ async function sendToMotrix(url, filename, referer) {
       return await startBackgroundDownload(ytUrl, filename || 'youtube_video', 
         'YouTube Download Started', 
         `Downloading "${filename || 'video'}" with full audio+video merge to your Downloads/Videos folder.`,
-        true // skipConfirmation flag
+        true, // skipConfirmation flag
+        format_id
       );
     }
 
@@ -575,7 +577,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     const url = msg.url;
     if (url) {
       userInitiatedDownloads.add(url);
-      sendToMotrix(url, msg.filename, referer).then(result => sendResponse(result));
+      sendToMotrix(url, msg.filename, referer, msg.format_id).then(result => sendResponse(result));
       return true;
     }
   }
