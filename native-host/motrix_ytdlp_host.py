@@ -152,6 +152,9 @@ while True:
                             label = f"{height}p" if height else "Video"
                             if height and fps and fps > 30:
                                 label += f"{int(fps)}"
+                            
+                            if not has_audio:
+                                label += " (No Sound)"
                                 
                             label += f" .{ext}"
                             
