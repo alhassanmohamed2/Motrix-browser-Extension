@@ -94,9 +94,9 @@ while True:
                     filename = received_message.get("filename", "linkedin_video")
                     format_id = received_message.get("format_id")
                     
-                    # Remove existing extension if present so we don't get .mp4.mp4
-                    if filename.lower().endswith('.mp4') or filename.lower().endswith('.webm'):
-                        filename = filename.rsplit('.', 1)[0]
+                    # Remove existing extension if present so we don't get .mp4.mp4 or .mp3.mp4
+                    import re
+                    filename = re.sub(r'\.(mp4|webm|mkv|mp3|m4a|ts|flv|avi|mov|wav|ogg)$', '', filename, flags=re.IGNORECASE)
                         
                     safe_title = "".join([c for c in filename if c not in '<>:"/\\|?*\n\r\t']).rstrip()
                     safe_title = safe_title.replace(" ", "_")
@@ -119,7 +119,10 @@ while True:
                     cmd = f'{shlex.quote(yt_dlp_path)} --cookies-from-browser chrome -f {shlex.quote(format_spec)} --merge-output-format mp4 -o {shlex.quote(out_path)} {shlex.quote(url)}'
                     
                     # Start the process in the background, don't wait for it
-                    subprocess.Popen(cmd, shell=True, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    log_file = open("/tmp/motrix_ytdlp_download.log", "a")
+                    log_file.write(f"\n=== {safe_title} ===\nCmd: {cmd}\n")
+                    log_file.flush()
+                    subprocess.Popen(cmd, shell=True, start_new_session=True, stdout=log_file, stderr=log_file)
                     
                     with open("/tmp/motrix_host.log", "a") as f:
                         f.write(f"Started background download for {url} to {out_path}\n")

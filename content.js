@@ -476,7 +476,10 @@
                   if (chrome.runtime.lastError || !response || !response.success) {
                     showPanelStatus(panel, 'error', response?.error || 'Failed');
                   } else {
-                    showPanelStatus(panel, 'success', 'Sent to Motrix!');
+                    const msg = response.message === 'Downloading in background'
+                      ? '⬇️ Downloading to ~/Downloads/Videos'
+                      : '✅ Sent to Motrix!';
+                    showPanelStatus(panel, 'success', msg);
                   }
                 });
               });
