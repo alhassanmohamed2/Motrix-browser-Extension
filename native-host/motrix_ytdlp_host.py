@@ -142,8 +142,11 @@ while True:
                     for f in info.get("formats", []):
                         # Motrix/aria2 cannot merge video+audio.
                         # Pre-merged formats (both codecs exist) max out at 720p on YouTube.
-                        # 1080p+ are video-only streams. We will include them but label them as (No Sound).
                         if f.get("vcodec") != "none":
+                            url = f.get("url", "")
+                            if not url or "manifest" in url:
+                                continue
+                                
                             height = f.get("height", 0)
                             ext = f.get("ext", "mp4")
                             fps = f.get("fps")
@@ -206,8 +209,10 @@ while True:
                         send_message(encode_message({"success": True, "final_url": url, "error": str(e)}))
                     
                 else:
-                    # Original get_best logic
-                    cmd = [yt_dlp_path, "-J", "--no-playlist", "-f", "b[ext=mp4]/b", url]
+                    # get_best: try to get a single format with both video+audio.
+                    # YouTube no longer has pre-merged formats for most videos,
+                    # so we fall back to best video-only (which Motrix can download, but without sound).
+                    cmd = [yt_dlp_path, "-J", "--no-playlist", url]
                     res = subprocess.run(cmd, capture_output=True, text=True)
                     
                     if res.returncode != 0:
@@ -216,9 +221,31 @@ while True:
                         
                     info = json.loads(res.stdout)
                     
-                    direct_url = info.get('url')
+                    # Try to find a pre-merged format (has both video AND audio) — prefer mp4
+                    best_merged = None
+                    best_video_only = None
+                    for f in info.get("formats", []):
+                        has_video = f.get("vcodec") != "none" and f.get("vcodec") is not None
+                        has_audio = f.get("acodec") != "none" and f.get("acodec") is not None
+                        has_url = bool(f.get("url")) and "manifest" not in f.get("url", "")
+                        if has_video and has_url:
+                            if has_audio:
+                                # Pre-merged format — ideal for Motrix
+                                if best_merged is None or f.get("height", 0) > best_merged.get("height", 0):
+                                    best_merged = f
+                            else:
+                                # Video-only — Motrix can download but no sound
+                                if best_video_only is None or f.get("height", 0) > best_video_only.get("height", 0):
+                                    best_video_only = f
+                    
+                    chosen = best_merged or best_video_only
+                    if not chosen or not chosen.get("url"):
+                        send_message(encode_message({"success": False, "error": "No downloadable format found"}))
+                        continue
+                    
+                    direct_url = chosen.get('url')
                     title = info.get('title', 'video')
-                    ext = info.get('ext', 'mp4')
+                    ext = chosen.get('ext', 'mp4')
                     
                     # Sanitize title (allow all characters except illegal filename ones)
                     illegal_chars = '<>:"/\\|?*\n\r\t'
@@ -234,7 +261,8 @@ while True:
                         "success": True, 
                         "direct_url": direct_url, 
                         "filename": filename,
-                        "headers": headers
+                        "headers": headers,
+                        "has_audio": best_merged is not None
                     }))
             except Exception as e:
                 with open("/tmp/motrix_host.log", "a") as f:
