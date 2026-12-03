@@ -14,6 +14,10 @@ if ! command -v yt-dlp &> /dev/null; then
     exit 1
 fi
 
+if ! command -v ffmpeg &> /dev/null; then
+    echo "WARNING: ffmpeg is not installed. Videos above 360p will download without sound until you install it."
+fi
+
 if ! command -v python3 &> /dev/null; then
     echo "ERROR: python3 is not installed."
     exit 1

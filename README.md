@@ -42,8 +42,10 @@ By default, the extension automatically intercepts any file you click to downloa
 ### 2. Download YouTube & Other Streaming Videos
 Hover your mouse over any video player (on YouTube, Twitter, etc.). A sleek floating panel will appear in the top-left corner of the video.
 * Click **✨ Fetch Qualities (yt-dlp)**.
-* The extension will ask `yt-dlp` in the background for all available pre-merged video qualities (e.g., `720p .mp4`, `360p .mp4`).
+* The extension will ask `yt-dlp` in the background for all available video qualities (e.g., `1080p .mp4`, `720p .mp4`).
 * Click **Download** next to your preferred quality to instantly send it to Motrix!
+* **Sound is included at every quality.** YouTube serves anything above 360p as separate video and audio streams, so the extension queues both in Motrix and merges them with `ffmpeg` once they finish. You end up with one file, under the name Motrix shows. This needs `ffmpeg` installed; without it those qualities are labelled `(No Sound)`.
+* Streams Motrix cannot assemble (HLS / `.m3u8`) are downloaded by `yt-dlp` itself into the `Videos` folder of your Motrix download directory, after you confirm.
 
 ### 3. Right-Click Context Menu
 Right-click on any download link, image, or video, and select **Download with Motrix**.
@@ -59,6 +61,7 @@ Click the extension icon → **Settings** (gear icon) to configure:
 | Setting | Default | Description |
 |---------|---------|-------------|
 | RPC Server URL | `http://localhost:16800/jsonrpc` | Motrix's JSON-RPC endpoint. Leave this default unless you changed it in Motrix. |
+| RPC Secret | *(empty)* | Must match **Motrix → Preferences → Advanced → RPC Secret** if you set one there. |
 | Minimum File Size | `0 MB` | Files smaller than this won't be intercepted (0 = intercept all). |
 | Excluded Extensions | *(none)* | Comma-separated list of file extensions to skip (e.g., `jpg, png, html`). |
 | Video Overlay | `Enabled` | Shows the floating download button on video elements. |
@@ -66,6 +69,10 @@ Click the extension icon → **Settings** (gear icon) to configure:
 ## 🚀 Recent Improvements (v2.0 Update)
 
 This extension was recently rewritten and massively upgraded to provide a premium experience:
+- **Sound at every quality:** video-only YouTube formats are now downloaded together with their audio track through Motrix and merged automatically, instead of arriving silent.
+- **RPC secret support and clearer connection errors:** the extension can talk to a Motrix that has an RPC secret, times out instead of hanging, and tells you when Motrix is not running or rejects the secret.
+- **Correct video is downloaded:** "Download with Motrix" on a link or thumbnail on a video site now downloads what you clicked, not the video currently playing, and plain media files are no longer run through `yt-dlp` first.
+- **No extra Python packages:** the native host only uses the Python standard library (`requests` and `beautifulsoup4` are no longer needed).
 - **`yt-dlp` Native Bridge:** The biggest addition! The extension now natively communicates with `yt-dlp` on your OS. It automatically extracts direct `.mp4` streams from complex sites like YouTube, Twitter, and TikTok. 
 - **LinkedIn Video Scraper:** Integrated the `foogaro` python logic into the Native Host! LinkedIn hides its MP4s behind auth walls and broken HLS chunks. The extension now silently fetches LinkedIn's public SSR HTML, extracts the true `.mp4` URL using the `data-sources` attribute, and sends it directly to Motrix!
 - **Auto-Organization:** Downloads are now automatically categorized into neat subfolders inside your Motrix download directory based on file extension (e.g., `Videos`, `Images`, `Audio`, `Documents`, `Programs`, `Archives`).
@@ -82,6 +89,16 @@ This extension was recently rewritten and massively upgraded to provide a premiu
 - The extension only communicates with your local Motrix instance via JSON-RPC.
 - The `yt-dlp` bridge runs locally on your PC. No cloud APIs are used, preserving your privacy.
 - Download interception only fires for user-initiated actions to prevent invisible downloads.
+- Only the cookies of the file's own URL are passed to Motrix — never the cookies of the page you were on.
+- The native host only accepts `http(s)` URLs, so text from a web page can never be read as a `yt-dlp` option.
+- Native host logs live in `~/.cache/motrix-extension/` (`host.log`, and `jobs.log` for background downloads and merges).
+
+## 🧪 Tests
+
+```bash
+node --test test/background.test.js      # extension logic against a fake Motrix RPC
+python3 -m unittest discover test        # native host, including a real ffmpeg merge
+```
 - No external CDN dependencies — all assets are bundled locally.
 
 ## License
