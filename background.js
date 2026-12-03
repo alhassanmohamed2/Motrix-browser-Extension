@@ -1,33 +1,44 @@
 // === Constants & State ===
-const DEFAULTS = { 
-  rpcUrl: 'http://localhost:16800/jsonrpc', 
-  minFileSize: 0, 
-  excludedExtensions: [], 
-  enabled: true 
+const DEFAULTS = {
+  rpcUrl: 'http://localhost:16800/jsonrpc',
+  rpcSecret: '',
+  minFileSize: 0,
+  excludedExtensions: [],
+  enabled: true
 };
+const RPC_TIMEOUT_MS = 8000;
+const VIDEO_SITES = ['youtube.com', 'youtu.be', 'twitter.com', 'x.com', 'facebook.com', 'instagram.com',
+  'tiktok.com', 'reddit.com', 'vimeo.com', 'twitch.tv', 'linkedin.com'];
 let state = { ...DEFAULTS };
 let motrixCache = { promise: null, timestamp: 0, TTL: 10000 };
 const userInitiatedDownloads = new Set(); // URLs user explicitly triggered
 
 // === Settings Management ===
-// Load from storage, listen for changes
-chrome.storage.local.get(DEFAULTS, (items) => {
-  state.rpcUrl = items.rpcUrl ?? DEFAULTS.rpcUrl;
-  state.minFileSize = items.minFileSize ?? DEFAULTS.minFileSize;
-  state.excludedExtensions = items.excludedExtensions ?? DEFAULTS.excludedExtensions;
-  state.enabled = items.enabled ?? DEFAULTS.enabled;
-});
+// The service worker can be woken by a download before storage has answered,
+// so anything that needs the settings awaits this first.
+const settingsReady = chrome.storage.local.get(DEFAULTS).then((items) => Object.assign(state, items));
 
 chrome.storage.onChanged.addListener((changes, namespace) => {
-  if (namespace === 'local') {
-    if (changes.rpcUrl) state.rpcUrl = changes.rpcUrl.newValue ?? DEFAULTS.rpcUrl;
-    if (changes.minFileSize) state.minFileSize = changes.minFileSize.newValue ?? DEFAULTS.minFileSize;
-    if (changes.excludedExtensions) state.excludedExtensions = changes.excludedExtensions.newValue ?? DEFAULTS.excludedExtensions;
-    if (changes.enabled) state.enabled = changes.enabled.newValue ?? DEFAULTS.enabled;
+  if (namespace !== 'local') return;
+  for (const key of Object.keys(DEFAULTS)) {
+    if (changes[key]) state[key] = changes[key].newValue ?? DEFAULTS[key];
   }
+  if (changes.rpcUrl || changes.rpcSecret) motrixCache.timestamp = 0;
 });
 
+/** True when the URL's host is one of the domains or a subdomain of one. */
+function hostMatches(url, domains) {
+  try {
+    const host = new URL(url).hostname;
+    return domains.some(d => host === d || host.endsWith('.' + d));
+  } catch {
+    return false;
+  }
+}
+
 // === RPC Helper ===
+const withToken = (params) => state.rpcSecret ? [`token:${state.rpcSecret}`, ...params] : params;
+
 /**
  * Sends a JSON-RPC request to Motrix.
  * @param {string} method The RPC method to call.
@@ -35,30 +46,35 @@ chrome.storage.onChanged.addListener((changes, namespace) => {
  * @returns {Promise<any>} The result from Motrix.
  */
 async function sendRPC(method, params = []) {
-  const payload = {
-    jsonrpc: "2.0",
-    id: Date.now().toString(),
-    method: method,
-    params: params
-  };
-
-  const response = await fetch(state.rpcUrl, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json'
-    },
-    body: JSON.stringify(payload)
-  });
-
-  if (!response.ok) {
-    throw new Error(`RPC request failed: ${response.statusText}`);
+  await settingsReady;
+  let response;
+  try {
+    response = await fetch(state.rpcUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: Date.now().toString(),
+        method,
+        // system.* methods take no token of their own; their nested calls carry it
+        params: method.startsWith('aria2.') ? withToken(params) : params
+      }),
+      signal: AbortSignal.timeout(RPC_TIMEOUT_MS)
+    });
+  } catch (e) {
+    throw new Error(`Cannot reach Motrix at ${state.rpcUrl} — is it running?`);
   }
 
-  const data = await response.json();
-  if (data.error) {
-    throw new Error(data.error.message);
+  // aria2 reports errors as HTTP 400 with the reason in the JSON body, so read the body first
+  const data = await response.json().catch(() => null);
+  if (data?.error) {
+    throw new Error(data.error.message === 'Unauthorized'
+      ? 'Motrix rejected the RPC secret — set it in the extension options'
+      : data.error.message);
   }
-
+  if (!response.ok || !data) {
+    throw new Error(`RPC request failed: ${response.status} ${response.statusText}`);
+  }
   return data.result;
 }
 
@@ -74,28 +90,35 @@ async function isMotrixRunning() {
   }
 
   motrixCache.promise = (async () => {
+    let running = false;
     try {
-      const version = await sendRPC("aria2.getVersion");
-      return !!version;
-    } catch (e) {
-      return false;
-    }
+      running = !!(await sendRPC("aria2.getVersion"));
+    } catch (e) {}
+    updateBadge(running);
+    return running;
   })();
   motrixCache.timestamp = now;
 
   return motrixCache.promise;
 }
 
-// === Download to Motrix ===
-/**
- * Sends a download URL to Motrix.
- * @param {string} url The URL to download.
- * @param {string} filename The suggested filename.
- * @param {string} referer The referring page URL.
- */
-async function resolveWithYtDlp(url, action = 'get_best') {
+/** Motrix's download directory plus a category subfolder, or null when Motrix cannot be asked. */
+async function downloadDir(subfolder) {
+  try {
+    const { dir } = await sendRPC('aria2.getGlobalOption');
+    if (!dir) return null;
+    const separator = dir.includes('\\') ? '\\' : '/';
+    return dir.endsWith(separator) ? `${dir}${subfolder}` : `${dir}${separator}${subfolder}`;
+  } catch (e) {
+    console.warn("Failed to read Motrix download dir:", e);
+    return null;
+  }
+}
+
+// === Native Host (yt-dlp / ffmpeg bridge) ===
+function nativeMessage(message) {
   return new Promise((resolve) => {
-    chrome.runtime.sendNativeMessage('com.motrix.ytdlp', { url: url, action: action }, (response) => {
+    chrome.runtime.sendNativeMessage('com.motrix.ytdlp', message, (response) => {
       if (chrome.runtime.lastError) {
         resolve({ success: false, error: chrome.runtime.lastError.message });
       } else {
@@ -103,6 +126,10 @@ async function resolveWithYtDlp(url, action = 'get_best') {
       }
     });
   });
+}
+
+function resolveWithYtDlp(url, action = 'get_best') {
+  return nativeMessage({ url, action });
 }
 
 async function askUserConfirmation(message) {
@@ -124,135 +151,107 @@ async function askUserConfirmation(message) {
   return true;
 }
 
-async function startBackgroundDownload(url, filename, notifyTitle, notifyMessage, skipConfirmation = false, format_id = null) {
-  if (!skipConfirmation) {
-    const confirmed = await askUserConfirmation("Motrix cannot process this stream natively.\n\nDo you want the extension's background engine to download this video directly to your Downloads folder instead?");
-    if (!confirmed) {
-      return { success: false, error: 'User cancelled background download' };
-    }
+/** Hands a stream aria2 cannot assemble (HLS) to yt-dlp, which downloads it outside Motrix. */
+async function startBackgroundDownload(url, filename, { format_id = null, referer = '' } = {}) {
+  const dir = await downloadDir('Videos');
+  const where = dir || 'your Downloads/Videos folder';
+  const confirmed = await askUserConfirmation(`Motrix cannot process this stream natively.\n\nDo you want the extension's background engine to download this video directly to ${where} instead?`);
+  if (!confirmed) {
+    return { success: false, error: 'User cancelled background download' };
   }
-  
-  return new Promise((resolve) => {
-    chrome.runtime.sendNativeMessage('com.motrix.ytdlp', {
-      action: 'download_hls_background',
-      url: url,
-      filename: filename || 'video',
-      format_id: format_id
-    }, (response) => {
-      chrome.notifications.create({
-        type: 'basic',
-        iconUrl: 'icons/icon48.png',
-        title: notifyTitle,
-        message: notifyMessage
-      });
-      resolve({ success: true, message: 'Downloading in background' });
-    });
+
+  const response = await nativeMessage({
+    action: 'download_hls_background',
+    url,
+    filename: filename || 'video',
+    format_id,
+    referer,
+    dir
   });
+  if (!response?.success) {
+    return { success: false, error: response?.error || 'Background downloader is not available' };
+  }
+
+  chrome.notifications.create({
+    type: 'basic',
+    iconUrl: 'icons/icon48.png',
+    title: 'Background Download Started',
+    message: `Motrix cannot merge HLS chunks, so this video is being downloaded to ${where} by the extension's background engine.`
+  });
+  return { success: true, message: 'Downloading in background' };
 }
 
-async function sendToMotrix(url, filename, referer, format_id = null) {
+// === Download to Motrix ===
+/**
+ * Sends a download URL to Motrix.
+ * @param {string} url The URL to download.
+ * @param {string} filename The suggested filename.
+ * @param {string} referer The referring page URL.
+ * @param {Object} extra From "Fetch Qualities": the yt-dlp format_id, the request headers yt-dlp
+ *   got the URL with, and for video-only formats the audio stream ({url, ext}) to merge in.
+ */
+async function sendToMotrix(url, filename, referer, { format_id = null, audio = null, headers = null } = {}) {
   try {
     // If the URL is already a direct googlevideo.com CDN link (e.g. from "Fetch Qualities"),
     // it was already resolved by yt-dlp. Send it straight to Motrix — Motrix CAN download these.
     const isAlreadyResolvedCdn = /googlevideo\.com\/videoplayback/i.test(url);
 
     // If it's an HLS stream (m3u8 or ISM), Motrix's aria2 engine cannot merge the chunks properly.
-    // For LinkedIn, we first try the foogaro method to get a direct MP4 that Motrix CAN download.
     const isHlsOrPlaylist = !isAlreadyResolvedCdn && (/\.m3u8(\?|$)/i.test(url) || /\.ism(\?|$|\/)/i.test(url) || url.includes('/playlist/vid/'));
-    
+
     if (isHlsOrPlaylist) {
-      // For LinkedIn URLs, try foogaro method first: fetch public HTML to get direct MP4
-      if (referer && referer.includes('linkedin.com')) {
-        try {
-          const linkedinResponse = await new Promise((resolve) => {
-            chrome.runtime.sendNativeMessage('com.motrix.ytdlp', {
-              action: 'get_linkedin_mp4',
-              url: referer,
-              post_url: referer,
-              filename: filename || 'linkedin_video'
-            }, (response) => {
-              if (chrome.runtime.lastError) {
-                resolve({ success: false, error: chrome.runtime.lastError.message });
-              } else {
-                resolve(response);
-              }
-            });
-          });
-          
-          if (linkedinResponse && linkedinResponse.success && linkedinResponse.direct_url) {
-            // We got a direct MP4! Send it to Motrix normally.
-            url = linkedinResponse.direct_url;
-            filename = linkedinResponse.filename || filename;
-            // Don't return here — fall through to the normal Motrix send code below
-          } else {
-            // Foogaro failed, fall back to background yt-dlp download
-            return await startBackgroundDownload(url, filename, 'Background Download Started', 'Downloading LinkedIn video in background to your Downloads folder.');
-          }
-        } catch (e) {
-          // If anything fails, still try background download
-          return await startBackgroundDownload(url, filename, 'Background Download Started', 'Downloading video in background to your Downloads folder.');
-        }
+      // LinkedIn's public (logged-out) post HTML carries a direct MP4 that Motrix CAN download.
+      const linkedin = hostMatches(referer, ['linkedin.com'])
+        ? await nativeMessage({ action: 'get_linkedin_mp4', url: referer, post_url: referer, filename: filename || 'linkedin_video' })
+        : null;
+      if (linkedin?.success && linkedin.direct_url) {
+        url = linkedin.direct_url;
+        filename = linkedin.filename || filename;
       } else {
-        // Non-LinkedIn HLS: use background downloader as before
-        return await startBackgroundDownload(url, filename, 'Background Download Started', 'Motrix cannot merge HLS chunks natively. This video is being downloaded directly to your Downloads folder using the extension\'s background engine!');
+        // A quality picked from "Fetch Qualities" only means something to yt-dlp on the page it came from.
+        return await startBackgroundDownload(format_id && referer ? referer : url, filename, { format_id, referer });
       }
     }
 
-    const options = {};
-    options.header = [];
+    const options = { header: [] };
     if (referer) options.header.push(`Referer: ${referer}`);
 
-    // Extract cookies for the target site and pass them to Motrix (fixes LinkedIn 403 Forbidden errors)
+    // Pass the download URL's own cookies to Motrix (fixes 403s on login-gated files).
+    // Never the referring page's: those are another site's session and would leak to this host.
     try {
-      const urlsToGetCookies = [];
-      if (referer && referer.startsWith('http')) urlsToGetCookies.push(referer);
-      if (url && url.startsWith('http')) urlsToGetCookies.push(url);
-      
-      let allCookies = [];
-      for (const targetUrl of [...new Set(urlsToGetCookies)]) {
-        const cookies = await new Promise((resolve) => {
-          chrome.cookies.getAll({ url: targetUrl }, resolve);
-        });
-        if (cookies) allCookies = allCookies.concat(cookies);
-      }
-      
-      if (allCookies.length > 0) {
-        // Deduplicate cookies by name
-        const uniqueCookies = {};
-        allCookies.forEach(c => uniqueCookies[c.name] = c.value);
-        const cookieStr = Object.entries(uniqueCookies).map(([k, v]) => `${k}=${v}`).join('; ');
-        options.header.push(`Cookie: ${cookieStr}`);
+      const cookies = /^https?:/i.test(url) ? await chrome.cookies.getAll({ url }) : [];
+      if (cookies.length > 0) {
+        options.header.push(`Cookie: ${cookies.map(c => `${c.name}=${c.value}`).join('; ')}`);
       }
     } catch (e) {}
 
-    const isDirectMedia = /\.(mp4|webm|mkv|mp3|m4a|ts|m3u8)(\?|$)/i.test(url);
-    const siteTestTarget = referer || url;
-    const isVideoSite = /youtube\.com|youtu\.be|twitter\.com|x\.com|facebook\.com|instagram\.com|tiktok\.com|reddit\.com|vimeo\.com|twitch\.tv|linkedin\.com/i.test(siteTestTarget);
-
-    // Prefer resolving via yt-dlp against the *page* URL (referer), since that's
-    // where the real title lives — the raw googlevideo CDN url never has it.
-    // BUT: skip re-resolution if the URL was already resolved by "Fetch Qualities" (direct CDN link).
-    if (isVideoSite && !isAlreadyResolvedCdn) {
-      const resolveTarget = /youtube\.com|youtu\.be/i.test(siteTestTarget) && referer ? referer : url;
+    // Ask yt-dlp only about pages of video sites, never about a media file that happens to be
+    // linked from one. A blob: URL means nothing outside its page, so resolve the page instead.
+    const isDirectMedia = /\.(mp4|webm|mkv|mp3|m4a|ts|jpe?g|png|gif|webp)(\?|$)/i.test(url);
+    const resolveTarget = url.startsWith('blob:') ? referer : url;
+    if (!isAlreadyResolvedCdn && !isDirectMedia && hostMatches(resolveTarget, VIDEO_SITES)) {
       const ytResponse = await resolveWithYtDlp(resolveTarget);
-      if (ytResponse && ytResponse.success) {
-        if (ytResponse.direct_url) url = ytResponse.direct_url;
-        if (ytResponse.filename) filename = ytResponse.filename;
-        if (ytResponse.headers) {
-          // For YouTube, yt-dlp's headers are critical — they must override any browser cookies/headers.
-          // YouTube's CDN will reject the download if it sees conflicting auth from both yt-dlp and browser cookies.
-          if (/youtube\.com|youtu\.be|googlevideo\.com/i.test(url)) {
-            options.header = Object.entries(ytResponse.headers).map(([k, v]) => `${k}: ${v}`);
-            // Add Origin header — YouTube's CDN now requires this
-            options.header.push('Origin: https://www.youtube.com');
-          } else {
-            const headers = Object.entries(ytResponse.headers).map(([k, v]) => `${k}: ${v}`);
-            options.header = options.header ? options.header.concat(headers) : headers;
-          }
-        }
+      if (ytResponse?.success) {
+        url = ytResponse.direct_url || url;
+        filename = ytResponse.filename || filename;
+        headers = ytResponse.headers || headers;
+        audio = ytResponse.audio || null;
       }
-    } else if (isAlreadyResolvedCdn) {
-      // Already a direct CDN URL — just add the essential headers for YouTube
+    }
+
+    if (!/^(https?|ftp|magnet):/i.test(url)) {
+      throw new Error('This video is a stream without a direct URL — use "Fetch Qualities" instead.');
+    }
+
+    const isGoogleVideo = hostMatches(url, ['googlevideo.com']);
+    if (headers && Object.keys(headers).length > 0) {
+      const resolved = Object.entries(headers).map(([k, v]) => `${k}: ${v}`);
+      // YouTube's CDN rejects a request that mixes yt-dlp's client headers with browser
+      // cookies, so there they replace ours instead of joining them. It also wants an Origin.
+      options.header = isGoogleVideo
+        ? [...resolved, 'Origin: https://www.youtube.com']
+        : options.header.concat(resolved);
+    } else if (isGoogleVideo) {
       options.header = [
         'User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36',
         'Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
@@ -281,48 +280,56 @@ async function sendToMotrix(url, filename, referer, format_id = null) {
     }
 
     if (filename) options.out = filename;
-    
-    try {
-      // Determine category based on extension
-      let subfolder = 'Others';
-      const extMatch = filename ? filename.match(/\.([^.]+)$/) : url.match(/\.([^.?]+)(?:\?|$)/);
-      if (extMatch) {
-        const ext = extMatch[1].toLowerCase();
-        if (['mp4', 'webm', 'mkv', 'avi', 'mov', 'flv', 'ts'].includes(ext)) {
-          subfolder = 'Videos';
-        } else if (['jpg', 'jpeg', 'png', 'gif', 'webp', 'svg', 'bmp'].includes(ext)) {
-          subfolder = 'Images';
-        } else if (['mp3', 'wav', 'm4a', 'flac', 'ogg'].includes(ext)) {
-          subfolder = 'Audio';
-        } else if (['pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'txt', 'md'].includes(ext)) {
-          subfolder = 'Documents';
-        } else if (['zip', 'rar', '7z', 'tar', 'gz', 'bz2'].includes(ext)) {
-          subfolder = 'Archives';
-        } else if (['exe', 'msi', 'dmg', 'apk', 'deb', 'rpm'].includes(ext)) {
-          subfolder = 'Programs';
-        }
-      }
 
-      // Get Motrix default download directory
-      const globalOpts = await sendRPC('aria2.getGlobalOption');
-      if (globalOpts && globalOpts.dir) {
-        // Append subfolder, using correct path separator (handling Windows and Unix)
-        const separator = globalOpts.dir.includes('\\') ? '\\' : '/';
-        options.dir = globalOpts.dir.endsWith(separator) ? `${globalOpts.dir}${subfolder}` : `${globalOpts.dir}${separator}${subfolder}`;
+    // Determine category based on extension
+    let subfolder = 'Others';
+    const extMatch = filename ? filename.match(/\.([^.]+)$/) : url.match(/\.([^.?]+)(?:\?|$)/);
+    if (extMatch) {
+      const ext = extMatch[1].toLowerCase();
+      if (['mp4', 'webm', 'mkv', 'avi', 'mov', 'flv', 'ts'].includes(ext)) {
+        subfolder = 'Videos';
+      } else if (['jpg', 'jpeg', 'png', 'gif', 'webp', 'svg', 'bmp'].includes(ext)) {
+        subfolder = 'Images';
+      } else if (['mp3', 'wav', 'm4a', 'flac', 'ogg'].includes(ext)) {
+        subfolder = 'Audio';
+      } else if (['pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'txt', 'md'].includes(ext)) {
+        subfolder = 'Documents';
+      } else if (['zip', 'rar', '7z', 'tar', 'gz', 'bz2'].includes(ext)) {
+        subfolder = 'Archives';
+      } else if (['exe', 'msi', 'dmg', 'apk', 'deb', 'rpm'].includes(ext)) {
+        subfolder = 'Programs';
       }
-    } catch (e) {
-      console.warn("Failed to set subfolder:", e);
     }
+    const dir = await downloadDir(subfolder);
+    if (dir) options.dir = dir;
 
     // Aria2 drops options.out if the URL redirects (e.g. googlevideo.com CDNs)
-    if (url.includes('googlevideo.com/videoplayback')) {
+    if (/googlevideo\.com\/videoplayback/i.test(url)) {
       const redirectResponse = await resolveWithYtDlp(url, 'resolve_redirect');
       if (redirectResponse?.success && redirectResponse.final_url) {
         url = redirectResponse.final_url;
       }
     }
 
-    await sendRPC('aria2.addUri', [[url], options]);
+    let merging = false;
+    if (audio?.url) {
+      // Video-only stream: queue the audio next to it and let the native host mux them when
+      // both finish. One multicall, because plain aria2 and the Motrix fork (which opens its
+      // Add Task dialog for a lone addUri) both queue it untouched and return the real GIDs.
+      const audioOut = `${filename.replace(/\.[^.]+$/, '')}.audio.${audio.ext}`;
+      const results = await sendRPC('system.multicall', [[
+        { methodName: 'aria2.addUri', params: withToken([[url], options]) },
+        { methodName: 'aria2.addUri', params: withToken([[audio.url], { ...options, out: audioOut }]) }
+      ]]);
+      const [video_gid, audio_gid] = results.map(r => Array.isArray(r) ? r[0] : null);
+      if (!video_gid || !audio_gid) {
+        throw new Error(results.find(r => r?.message)?.message || 'Motrix rejected the download');
+      }
+      const job = await nativeMessage({ action: 'merge_when_done', rpc_url: state.rpcUrl, secret: state.rpcSecret, video_gid, audio_gid });
+      merging = !!job?.success;
+    } else {
+      await sendRPC('aria2.addUri', [[url], options]);
+    }
 
     await addToHistory({
       url,
@@ -335,10 +342,14 @@ async function sendToMotrix(url, filename, referer, format_id = null) {
       type: 'basic',
       iconUrl: 'icons/icon48.png',
       title: 'Sent to Motrix',
-      message: `Successfully started downloading ${filename || 'file'}.`
+      message: audio?.url
+        ? (merging
+          ? `Downloading ${filename}: video and audio are fetched separately and merged when both finish.`
+          : `Downloading ${filename} as separate video and audio files (could not start the merge step).`)
+        : `Successfully started downloading ${filename || 'file'}.`
     });
 
-    return { success: true };
+    return { success: true, merging };
   } catch (error) {
     console.error('Failed to send to Motrix:', error);
     chrome.notifications.create({
@@ -545,7 +556,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     const url = msg.url;
     if (url) {
       userInitiatedDownloads.add(url);
-      sendToMotrix(url, msg.filename, referer, msg.format_id).then(result => sendResponse(result));
+      sendToMotrix(url, msg.filename, referer, { format_id: msg.format_id, audio: msg.audio, headers: msg.headers })
+        .then(result => sendResponse(result));
       return true;
     }
   }
@@ -556,13 +568,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg.type === 'get-ytdlp-formats') {
-    chrome.runtime.sendNativeMessage('com.motrix.ytdlp', { action: 'get_formats', url: msg.url }, (response) => {
-      if (chrome.runtime.lastError) {
-        sendResponse({ success: false, error: chrome.runtime.lastError.message });
-      } else {
-        sendResponse(response);
-      }
-    });
+    nativeMessage({ action: 'get_formats', url: msg.url }).then(sendResponse);
     return true;
   }
 
@@ -578,12 +584,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 });
 
 // === Periodic Status Check ===
-setInterval(async () => { 
-  updateBadge(await isMotrixRunning()); 
-}, 30000);
+// isMotrixRunning() refreshes the badge itself, so the popup's check keeps it current too.
+setInterval(isMotrixRunning, 30000);
 
 // Initial check
-isMotrixRunning().then(updateBadge);
+isMotrixRunning();
 
 // === Media URL Sniffer ===
 const sniffedMedia = new Map();

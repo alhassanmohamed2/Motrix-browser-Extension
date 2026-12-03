@@ -6,6 +6,7 @@
 
 const DEFAULTS = {
   rpcUrl: 'http://localhost:16800/jsonrpc',
+  rpcSecret: '',
   minFileSize: 0,                                     // in MB (0 = intercept all)
   excludedExtensions: [],
   videoOverlay: true,
@@ -15,6 +16,7 @@ const DEFAULTS = {
 // === DOM Elements ===
 const el = {
   rpcUrl: document.getElementById('rpc-url'),
+  rpcSecret: document.getElementById('rpc-secret'),
   testBtn: document.getElementById('test-btn'),
   testResult: document.getElementById('test-result'),
   minSize: document.getElementById('min-size'),
@@ -35,6 +37,7 @@ const el = {
 function loadSettings() {
   chrome.storage.local.get(DEFAULTS, (result) => {
     el.rpcUrl.value = result.rpcUrl ?? DEFAULTS.rpcUrl;
+    el.rpcSecret.value = result.rpcSecret ?? DEFAULTS.rpcSecret;
     // Use ?? so that 0 is preserved (|| would treat 0 as falsy)
     el.minSize.value = result.minFileSize ?? DEFAULTS.minFileSize;
     el.excludedExt.value = (result.excludedExtensions ?? DEFAULTS.excludedExtensions).join(', ');
@@ -75,6 +78,7 @@ function saveSettings() {
 
   const settings = {
     rpcUrl,
+    rpcSecret: el.rpcSecret.value,
     minFileSize,
     excludedExtensions: extensions,
     videoOverlay: el.videoOverlay.checked,
@@ -130,7 +134,7 @@ async function testConnection() {
         jsonrpc: '2.0',
         id: 'test-connection',
         method: 'aria2.getVersion',
-        params: []
+        params: el.rpcSecret.value ? [`token:${el.rpcSecret.value}`] : []
       }),
       signal: AbortSignal.timeout(5000)
     });
@@ -173,6 +177,7 @@ function exportSettings() {
       _version: 1,
       _exported: new Date().toISOString(),
       ...result,
+      rpcSecret: undefined, // a credential does not belong in a shareable settings file
     };
 
     const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });

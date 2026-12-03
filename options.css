@@ -140,6 +140,7 @@ body {
 /* === Form Inputs === */
 .setting-group input[type="url"],
 .setting-group input[type="text"],
+.setting-group input[type="password"],
 .setting-group input[type="number"] {
   width: 100%;
   background: var(--bg-input);

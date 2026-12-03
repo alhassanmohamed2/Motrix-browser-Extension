@@ -25,16 +25,18 @@
 
   function detectPlatform() {
     const host = window.location.hostname;
-    if (host.includes('youtube.com') || host.includes('youtu.be')) return 'youtube';
-    if (host.includes('twitter.com') || host.includes('x.com')) return 'twitter';
-    if (host.includes('facebook.com') || host.includes('fb.watch')) return 'facebook';
-    if (host.includes('instagram.com')) return 'instagram';
-    if (host.includes('vimeo.com')) return 'vimeo';
-    if (host.includes('twitch.tv')) return 'twitch';
-    if (host.includes('dailymotion.com')) return 'dailymotion';
-    if (host.includes('reddit.com')) return 'reddit';
-    if (host.includes('tiktok.com')) return 'tiktok';
-    if (host.includes('linkedin.com')) return 'linkedin';
+    // Exact domain or a subdomain of it: a bare includes('x.com') also matched dropbox.com.
+    const on = (...domains) => domains.some(d => host === d || host.endsWith('.' + d));
+    if (on('youtube.com', 'youtu.be')) return 'youtube';
+    if (on('twitter.com', 'x.com')) return 'twitter';
+    if (on('facebook.com', 'fb.watch')) return 'facebook';
+    if (on('instagram.com')) return 'instagram';
+    if (on('vimeo.com')) return 'vimeo';
+    if (on('twitch.tv')) return 'twitch';
+    if (on('dailymotion.com')) return 'dailymotion';
+    if (on('reddit.com')) return 'reddit';
+    if (on('tiktok.com')) return 'tiktok';
+    if (on('linkedin.com')) return 'linkedin';
     return 'generic';
   }
 
@@ -99,16 +101,6 @@
     const dataSrc = video.getAttribute('data-src');
     if (dataSrc) addSource(dataSrc, 'Alternate Source');
 
-    // Platform-specific extraction
-    if (PLATFORM === 'twitter' || PLATFORM === 'reddit') {
-      // Twitter/Reddit often have the video URL in a nearby element or parent
-      const poster = video.getAttribute('poster');
-      if (poster && !poster.startsWith('blob:')) {
-        // Poster URLs sometimes hint at the video URL pattern
-        addSource(poster.replace(/\/[^/]+\.(jpg|png)/, '/video'), 'Poster-derived', { uncertain: true });
-      }
-    }
-
     // Try to find video URL from page metadata (og:video)
     const ogVideo = document.querySelector('meta[property="og:video"]');
     if (ogVideo && ogVideo.content) {
@@ -163,7 +155,7 @@
     if (PLATFORM === 'linkedin') {
       try {
         // 1. Foogaro Method: Fetch the public version of the post to get the data-sources attribute
-        const postUrl = findPostUrl(video);
+        const postUrl = getVideoPageUrl(video);
         if (postUrl && postUrl.includes('urn:li:activity')) {
           const res = await fetch(postUrl, { credentials: 'omit' });
           const text = await res.text();
@@ -436,7 +428,7 @@
               noFormats.className = 'motrix-source-item';
               const labelSpan = document.createElement('span');
               labelSpan.className = 'motrix-source-label';
-              labelSpan.textContent = 'No pre-merged formats found';
+              labelSpan.textContent = 'No downloadable formats found';
               noFormats.appendChild(labelSpan);
               sourceList.appendChild(noFormats);
               return;
@@ -470,15 +462,17 @@
                   type: 'send-to-motrix',
                   url: f.url,
                   format_id: f.format_id,
+                  audio: f.audio,
+                  headers: f.headers,
                   filename: outFilename,
-                  referer: window.location.href
+                  referer: pageUrl
                 }, (response) => {
                   if (chrome.runtime.lastError || !response || !response.success) {
                     showPanelStatus(panel, 'error', response?.error || 'Failed');
                   } else {
                     const msg = response.message === 'Downloading in background'
-                      ? '⬇️ Downloading to ~/Downloads/Videos'
-                      : '✅ Sent to Motrix!';
+                      ? '⬇️ Downloading in background'
+                      : (response.merging ? '✅ Sent to Motrix (with sound)' : '✅ Sent to Motrix!');
                     showPanelStatus(panel, 'success', msg);
                   }
                 });
